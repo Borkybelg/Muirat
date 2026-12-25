@@ -1,4 +1,3 @@
-bash -lc cat > /mnt/data/app.py <<'PY'
 import os
 import json
 import hmac
@@ -291,5 +290,3 @@ plotshape(ta.crossunder(fast, slow), title="SELL", location=location.abovebar, c
     c2.download_button('📥 Pine Script herunterladen',code,file_name='murat_indicator.pine',mime='text/plain')
     st.markdown('[TradingView Pine Editor öffnen](https://www.tradingview.com/chart/)')
     st.caption('Das Speichern des Pine-Codes führt ihn nicht in Streamlit aus. Änderungen an Pine-Code verändern die Python-Analyse oben nicht automatisch.')
-PY
-python -m py_compile /mnt/data/app.py && wc -l /mnt/data/app.py
