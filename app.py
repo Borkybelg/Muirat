@@ -1,669 +1,295 @@
+bash -lc cat > /mnt/data/app.py <<'PY'
+import os
+import json
+import hmac
+import html
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import yfinance as yf
-import os
 import requests
-import streamlit.components.v1 as components
-import streamlit as st
-import requests
-import feedparser # Falls Fehlermeldung: im Terminal 'pip install feedparser' eingeben
 
-def calculate_stochastic(df, k_window=14, d_window=3, overbought=90, oversold=10):
-    if len(df) < k_window + d_window:
-        return {"k": 50, "d": 50, "signal": "WAIT 🟡"}
+st.set_page_config(page_title='Investment Center Pro 2026', layout='wide')
+PORT='portfolio.csv'; WATCH='signals_watchlist.csv'; CHARTS='charts_config.csv'; PINE='pine_scripts.csv'
 
-    # Höchst- und Tiefststände der letzten n Tage
-    low_min = df['Low'].rolling(window=k_window).min()
-    high_max = df['High'].rolling(window=k_window).max()
-
-    # %K Berechnung
-    df['%K'] = 100 * ((df['Close'] - low_min) / (high_max - low_min + 1e-9))
-    # %D Berechnung (Durchschnitt von %K)
-    df['%D'] = df['%K'].rolling(window=d_window).mean()
-
-    last_k = df['%K'].iloc[-1]
-    last_d = df['%D'].iloc[-1]
-    prev_k = df['%K'].iloc[-2]
-    prev_d = df['%D'].iloc[-2]
-
-    # Signal-Logik für 90/10
-    signal = "WAIT 🟡"
-    
-    # LONG: Kreuzung von unten nach oben IM überverkauften Bereich (< 10)
-    if last_k > last_d and prev_k <= prev_d and last_k <= oversold:
-        signal = "STRONG LONG 🚀"
-    
-    # SHORT: Kreuzung von oben nach unten IM überkauften Bereich (> 90)
-    elif last_k < last_d and prev_k >= prev_d and last_k >= overbought:
-        signal = "STRONG SHORT 💀"
-        
-    return {"k": last_k, "d": last_d, "signal": signal}
-def calculate_signals(df):
-    # Alles hier drunter muss eingerückt sein!
-    if len(df) < 30: 
-        return {"rsi": 50, "ema20": 0, "trend": "Neutral", "cvd": 0, "oi": 0, "sentiment": "Neutral"}
-    
-    # RSI Berechnung nach TradingView Standard
-    delta = df['Close'].diff()
-    gain = delta.where(delta > 0, 0)
-    loss = -delta.where(delta < 0, 0)
-    
-    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    
-    rs = avg_gain / (avg_loss + 1e-9)
-    rsi_series = 100 - (100 / (1 + rs))
-    last_rsi = rsi_series.iloc[-1]
-    
-    ema20 = df['Close'].ewm(span=20, adjust=False).mean()
-    last_ema = ema20.iloc[-1]
-    last_p = df['Close'].iloc[-1]
-    
-    vol_delta = (df['Close'] - df['Open']) / (df['High'] - df['Low'] + 1e-9) * df['Volume']
-    cvd_val = vol_delta.rolling(window=20).sum().iloc[-1]
-    
-    if last_p > last_ema and last_rsi < 70: 
-        trend = "LONG 🟢"
-    elif last_p < last_ema and last_rsi > 30: 
-        trend = "SHORT 🔴"
-    else: 
-        trend = "WAIT 🟡"
-    
-    return {
-        "rsi": last_rsi, 
-        "ema20": last_ema, 
-        "trend": trend, 
-        "cvd": cvd_val, 
-        "sentiment": "BULLISH 🚀" if last_rsi > 50 else "BEARISH 📉"
-    }
-def get_free_crypto_news():
-    # Wir mischen die Feeds von CoinTelegraph und CoinDesk
-    feeds = [
-        "https://cointelegraph.com/rss/tag/bitcoin",
-        "https://www.coindesk.com/arc/outboundfeeds/rss/"
-    ]
-    all_news = []
-    for url in feeds:
-        try:
-            feed = feedparser.parse(url)
-            for entry in feed.entries[:3]: # Die neuesten 3 pro Seite
-                all_news.append({
-                    "title": entry.title,
-                    "link": entry.link,
-                    "source": "CoinDesk" if "coindesk" in url else "CoinTelegraph"
-                })
-        except:
-            continue
-    return all_news
-
-def get_crypto_panic_news():
-    # Ohne Key nutzen wir den öffentlichen RSS-Feed/API-Endpoint, der manchmal begrenzt ist
-    # Hol dir am besten einen kostenlosen Key auf cryptopanic.com
-    api_key = "DEIN_KEY_HIER" 
-    url = f"https://cryptopanic.com/api/v1/posts/?auth_token={api_key}&public=true&kind=news"
-    try:
-        r = requests.get(url, timeout=5)
-        data = r.json()
-        return data.get('results', [])
-    except:
-        return []
-def get_yahoo_news_safe(ticker="^GDAXI"):
-    try:
-        t = yf.Ticker(ticker)
-        news = t.news
-        if not news:
-            news = yf.Ticker("^GDAXI").news
-        return news
-    except:
-        return []
-
-# Das hier ist der "Alias", damit beide Namen funktionieren:
-get_yahoo_news = get_yahoo_news_safe 
-
-def get_crypto_panic_news(api_key="DEIN_API_KEY"):
-    url = f"https://cryptopanic.com/api/v1/posts/?auth_token={api_key}&public=true"
-    try:
-        r = requests.get(url, timeout=5)
-        return r.json().get('results', [])
-    except:
-        return []
-
-
-# Wechselkurse 1 Stunde lang speichern (spart pro Klick ca. 5-8 Sekunden)
-@st.cache_data(ttl=3600)
-def get_fx_rate_cached(from_curr, to_curr):
-    if not from_curr or from_curr == to_curr: return 1.0
-    try:
-        pair = f"{from_curr}{to_curr}=X"
-        return yf.Ticker(pair).fast_info.last_price
-    except: return 1.0
-
-# Preise 2 Minuten lang speichern
 @st.cache_data(ttl=120)
-def get_batch_prices(ticker_list):
-    if not ticker_list: return {}
-    data = yf.download(ticker_list, period="5d", interval="1d", progress=False)
-    prices = {}
-    if not data.empty:
-        for t in ticker_list:
-            try:
-                # Schneller Zugriff auf die letzte Close-Spalte
-                series = data['Close'][t].dropna() if len(ticker_list) > 1 else data['Close'].dropna()
-                prices[t] = series.iloc[-1]
-            except: prices[t] = None
-    return prices
-
-# --- 0. KONFIGURATION & SPEICHERUNG ---
-st.set_page_config(page_title="Investment Center Pro 2026", layout="wide")
-
-filename = "portfolio.csv"
-chart_config_file = "charts_config.csv"
-signal_watchlist_file = "signals_watchlist.csv"
-
-# --- 1. TECHNISCHE FUNKTIONEN (RSI, EMA, FX) ---
-def calculate_signals(df):
-    if len(df) < 30: 
-        return {"rsi": 50, "stoch_k": 50, "stoch_d": 50, "trend": "WAIT 🟡", "sentiment": "Neutral", "cvd": 0}
-    
-    # --- RSI BERECHNUNG ---
-    delta = df['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / (loss + 1e-9)
-    rsi_series = 100 - (100 / (1 + rs))
-    last_rsi = rsi_series.iloc[-1]
-
-    # --- STOCHASTIK BERECHNUNG (90/10) ---
-    low_14 = df['Low'].rolling(window=14).min()
-    high_14 = df['High'].rolling(window=14).max()
-    df['%K'] = 100 * ((df['Close'] - low_14) / (high_14 - low_14 + 1e-9))
-    df['%D'] = df['%K'].rolling(window=3).mean()
-    
-    last_k, last_d = df['%K'].iloc[-1], df['%D'].iloc[-1]
-    prev_k, prev_d = df['%K'].iloc[-2], df['%D'].iloc[-2]
-
-    # --- EMA & VOLUMEN (CVD) ---
-    ema20 = df['Close'].ewm(span=20, adjust=False).mean()
-    last_ema = ema20.iloc[-1]
-    last_p = df['Close'].iloc[-1]
-    vol_delta = (df['Close'] - df['Open']) / (df['High'] - df['Low'] + 1e-9) * df['Volume']
-    cvd_val = vol_delta.rolling(window=20).sum().iloc[-1]
-
-    # --- KOMBINIERTE LOGIK ---
-    trend = "WAIT 🟡"
-    # LONG: Stochastik Kreuzung unten (<10) + RSI niedrig
-    if last_k > last_d and prev_k <= prev_d and last_k <= 10:
-        trend = "STRONG LONG 🚀" if last_rsi < 40 else "LONG 🟢"
-    # SHORT: Stochastik Kreuzung oben (>90) + RSI hoch
-    elif last_k < last_d and prev_k >= prev_d and last_k >= 90:
-        trend = "STRONG SHORT 💀" if last_rsi > 60 else "SHORT 🔴"
-    # Fallback auf EMA Trend, wenn keine Stoch-Kreuzung vorliegt
-    elif last_p > last_ema:
-        trend = "TREND UP 📈"
-    elif last_p < last_ema:
-        trend = "TREND DOWN 📉"
-
-    return {
-        "rsi": last_rsi, 
-        "stoch_k": last_k,
-        "stoch_d": last_d,
-        "trend": trend, 
-        "cvd": cvd_val, 
-        "sentiment": "BULLISH 🚀" if last_rsi > 50 else "BEARISH 📉"
-    }
-
-def get_sector_performance():
-    sectors = {
-        "Technology (XLK)": "XLK",
-        "Energy (XLE)": "XLE",
-        "Health Care (XLV)": "XLV",
-        "Financials (XLF)": "XLF",
-        "Communication (XLC)": "XLC",
-        "Consumer Disc. (XLY)": "XLY",
-        "Industrials (XLI)": "XLI",
-        "Semiconductors (SOXX)": "SOXX"
-    }
-    
-    sec_results = []
-    try:
-        # Batch Download für alle Sektoren-ETFs
-        sec_data = yf.download(list(sectors.values()), period="5d", interval="1d", progress=False)['Close']
-        
-        for name, ticker in sectors.items():
-            if ticker in sec_data.columns:
-                series = sec_data[ticker].dropna()
-                if len(series) > 1:
-                    perf = ((series.iloc[-1] / series.iloc[0]) - 1) * 100
-                    sec_results.append({"Sektor": name, "Trend %": round(perf, 2)})
-    except Exception as e:
-        st.error(f"Sektor-Fehler: {e}")
-        
-    return pd.DataFrame(sec_results)
-    
-    delta = df['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / (loss + 1e-9)
-    rsi = 100 - (100 / (1 + rs))
-    ema20 = df['Close'].ewm(span=20, adjust=False).mean()
-    
-    # CVD & OI Proxy
-    vol_delta = (df['Close'] - df['Open']) / (df['High'] - df['Low'] + 1e-9) * df['Volume']
-    cvd = vol_delta.rolling(window=20).sum().iloc[-1]
-    oi_proxy = (df['Close'] * df['Volume']).rolling(window=20).mean().iloc[-1]
-    
-    last_p, last_rsi, last_ema20 = df['Close'].iloc[-1], rsi.iloc[-1], ema20.iloc[-1]
-    
-    # Sentiment & Trend
-    bull_score = 0
-    if last_p > last_ema20: bull_score += 1
-    if last_rsi < 60: bull_score += 1
-    if cvd > 0: bull_score += 1
-    sentiment = "BULLISH 🐂" if bull_score >= 2 else "BEARISH 🐻"
-    
-    if last_p > last_ema20 and last_rsi < 70: trend = "LONG 🟢"
-    elif last_p < last_ema20 and last_rsi > 30: trend = "SHORT 🔴"
-    else: trend = "WAIT 🟡"
-    
-    return {"rsi": last_rsi, "ema20": last_ema20, "trend": trend, "cvd": cvd, "oi": oi_proxy, "sentiment": sentiment}
+def history(ticker, period='3mo', interval='1d'):
+    data=yf.download(ticker, period=period, interval=interval, auto_adjust=True, progress=False)
+    if isinstance(data.columns,pd.MultiIndex): data.columns=data.columns.get_level_values(0)
+    return data.dropna(subset=['Close']) if not data.empty else data
 
 @st.cache_data(ttl=300)
-def get_fx_rate(from_curr, to_curr):
-    """Holt den Wechselkurs für ALLE Währungen (auch IDR, HKD, JPY)"""
-    if not from_curr or from_curr == to_curr: return 1.0
-    # Bereinigung von Yahoo-Sonderbezeichnungen
-    from_curr = str(from_curr).replace("ILA", "ILS").replace("GBp", "GBP")
-    try:
-        pair = f"{from_curr}{to_curr}=X"
-        rate = yf.Ticker(pair).fast_info.last_price
-        return rate if rate else 1.0
-    except:
-        return 1.0
+def live(ticker):
+    t=yf.Ticker(ticker); f=t.fast_info
+    return float(f.last_price), float(f.previous_close or f.last_price), str(f.currency or 'USD')
 
-def get_live_data(ticker):
+@st.cache_data(ttl=3600)
+def fx(a,b):
+    if a==b: return 1.0
+    a={'GBp':'GBP','ILA':'ILS'}.get(a,a)
+    try: return float(yf.Ticker(f'{a}{b}=X').fast_info.last_price)
+    except Exception: return 1.0
+
+def indicators(df):
+    d=df.copy(); c=d['Close'].astype(float)
+    d['ema20']=c.ewm(span=20,adjust=False).mean(); d['ema50']=c.ewm(span=50,adjust=False).mean()
+    delta=c.diff(); up=delta.clip(lower=0); down=-delta.clip(upper=0)
+    ag=up.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    al=down.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    rs=ag/al.replace(0,float('nan'))
+    d['rsi']=100-100/(1+rs)
+    d.loc[(al==0)&(ag>0),'rsi']=100
+    d.loc[(al==0)&(ag==0),'rsi']=50
+    low=d['Low'].rolling(14).min(); high=d['High'].rolling(14).max()
+    d['k']=100*(c-low)/(high-low).replace(0,float('nan'))
+    d['d']=d['k'].rolling(3).mean()
+    e12=c.ewm(span=12,adjust=False).mean(); e26=c.ewm(span=26,adjust=False).mean()
+    d['macd']=e12-e26; d['macd_signal']=d['macd'].ewm(span=9,adjust=False).mean()
+    vol=d.get('Volume',pd.Series(0,index=d.index)).fillna(0)
+    d['cvd_proxy']=(((c-d['Open'])/(d['High']-d['Low']).replace(0,float('nan')))*vol).fillna(0).rolling(20).sum()
+    return d
+
+def decision(d):
+    if len(d)<55: return 'WAIT 🟡'
+    a,b=d.iloc[-1],d.iloc[-2]
+    if pd.isna(a['k']) or pd.isna(a['d']): return 'WAIT 🟡'
+    if a['k']>a['d'] and b['k']<=b['d'] and a['k']<=10:
+        return 'STRONG LONG 🚀' if a['rsi']<40 else 'LONG 🟢'
+    if a['k']<a['d'] and b['k']>=b['d'] and a['k']>=90:
+        return 'STRONG SHORT 🔴' if a['rsi']>60 else 'SHORT 🔴'
+    return 'TREND UP 📈' if a['Close']>a['ema20'] else 'TREND DOWN 📉'
+
+def read_csv(path,columns):
     try:
-        t = yf.Ticker(ticker)
-        # Wir nutzen fast_info, da es viel schneller ist als t.info
-        fast = t.fast_info
-        return {
-            "price": fast.last_price, 
-            "currency": fast.currency, 
-            "name": ticker # Name weglassen spart Zeit (keine extra API-Abfrage)
-        }
-    except:
-        return None
-# --- 2. SIDEBAR (SENTIMENT & SETUP) ---
+        x=pd.read_csv(path)
+        return x if all(c in x.columns for c in columns) else pd.DataFrame(columns=columns)
+    except (FileNotFoundError,pd.errors.EmptyDataError): return pd.DataFrame(columns=columns)
+
+def save_csv(path,df): df.to_csv(path,index=False)
+
 with st.sidebar:
-    st.header("⚙️ Steuerung")
-    base_currency = st.radio("Basis-Währung:", ["EUR", "USD"])
-    st.divider()
-    st.subheader("⏱️ Signal-Intervall")
-    tf = st.selectbox("Timeframe:", ["5m", "30m", "1h", "4h", "8h", "12h", "1d"], index=6)
-    st.divider()
-    st.subheader("🌡️ Markt-Sentiment")
+    st.header('⚙️ Steuerung')
+    base=st.radio('Basis-Währung',['EUR','USD'])
+    tf=st.selectbox('Signal-Intervall',['5m','30m','1h','4h','8h','12h','1d'],index=6)
     try:
-        r = requests.get("https://api.alternative.me/fng/").json()
-        fng = r['data'][0]['value']
-        st.metric("Fear & Greed", f"{fng}/100", r['data'][0]['value_classification'])
-        st.progress(int(fng)/100)
-    except: st.write("Sentiment N/A")
-    st.divider()
-    num_charts = st.slider("Anzahl Charts", 1, 16, 4)
-    cols_layout = st.select_slider("Spalten", [1, 2, 3, 4], 2)
+        r=requests.get('https://api.alternative.me/fng/',timeout=5).json()['data'][0]
+        st.metric('Fear & Greed',f"{r['value']}/100",r['value_classification'])
+        st.progress(int(r['value'])/100)
+    except Exception: st.caption('Sentiment N/A')
+    num_charts=st.slider('Anzahl Charts',1,16,4)
+    cols_layout=st.select_slider('Spalten',[1,2,3,4],value=2)
 
-# --- 3. PASSWORT ---
-if "password_correct" not in st.session_state:
-    st.session_state["password_correct"] = False
-if not st.session_state["password_correct"]:
-    pwd = st.text_input("Sicherheitscode:", type="password")
-    if st.button("Anmelden") or (pwd.lower() == "pa"):
-        st.session_state["password_correct"] = True
-        st.rerun()
+# Passwort in Streamlit Cloud unter App Settings > Secrets als APP_PASSWORD setzen.
+try: password=str(st.secrets.get('APP_PASSWORD',''))
+except Exception: password=os.environ.get('APP_PASSWORD','')
+if not password:
+    st.error('APP_PASSWORD fehlt. Bitte in Streamlit Cloud unter App Settings > Secrets eintragen.')
+    st.stop()
+if not st.session_state.get('logged_in',False):
+    with st.form('login'):
+        pwd=st.text_input('Sicherheitscode',type='password')
+        if st.form_submit_button('Anmelden'):
+            if hmac.compare_digest(pwd,password): st.session_state.logged_in=True; st.rerun()
+            else: st.error('Falscher Sicherheitscode')
     st.stop()
 
-st.subheader("📊 Global Market Watch")
+st.subheader('📊 Global Market Watch')
+markets={
+'DAX':'^GDAXI','S&P 500':'^GSPC','Nasdaq':'^NDX','Dow Jones':'^DJI','Russell':'^RUT','BIST':'XU100.IS','Kospi':'^KS11','Russland':'^RTX','SDAX':'^SDAXI','MDAX':'^MDAXI','TecDAX':'^TECDAX','EUROSTOXX':'^STOXX50E','England':'^FTSE','Irland':'^ISEQ','Norwegen':'^OSEAX','Frankreich':'^FCHI','Spanien':'^IBEX','Schweiz':'^SSMI','Österreich':'^ATX','Italien':'FTSEMIB.MI','Australien':'^AXJO','Neuseeland':'^NZ50','Nikkei 225':'^N225','CSI300':'000300.SS','Singapur':'^STI','Brasilien':'^BVSP','Mexiko':'^MXX','Argentinien':'^MERV','Ägypten':'^CASE30','Südafrika':'^J200.JO','Dubai':'DFMGI.AE','Saudi-Arabien':'^TASI.SR','Israel':'^TA125.TA','BTC-USD':'BTC-USD','ETH-USD':'ETH-USD','ETH-EUR':'ETH-EUR','Gold':'GC=F','Silber':'SI=F','Brent':'BZ=F','VIX':'^VIX','EUR/TRY':'EURTRY=X','EUR/USD':'EURUSD=X','USD/GBP':'USDGBP=X','USD/JPY':'JPY=X','RINF':'RINF','MOVE':'^MOVE3M','EXY':'^129992-USD-CURW','DXY':'DX-Y.NYB'}
+with st.expander('🌍 Weltmärkte',expanded=True):
+    mc=st.columns(8)
+    for i,(name,tick) in enumerate(markets.items()):
+        try:
+            price,prev,_=live(tick); change=(price/prev-1)*100 if prev else 0
+            mc[i%8].metric(name,f'{price:.4f}' if '=X' in tick else f'{price:.2f}',f'{change:+.2f}%')
+        except Exception: mc[i%8].metric(name,'N/A')
 
-m_tickers = {
-    "DAX": "^GDAXI", "S&P 500": "^GSPC", "Nasdaq": "^NDX", "Dow Jones": "^DJI", "Russell": "^RUT","Bist":"XU100.IS", "Kospi": "KOSPI-3.KS" ,"RUSSLAND":"^RTX", 
-     "SDAX": "^SDAXI",  "MDAX": "^MDAXI", "TecDAX": "^TECDAX","EUROSTOXX": "^N100","ENGLAND":"^FTSE", "IRLAND":"^ISEQ", "NORWAY 25" : "^BNO25P", "FRENCH": "^FCHI", "SPANIEN":"^IBEX" ,"SCHWEIZ":"^SSMI",
-    "Austria":"^ATX" , "ITALIEN":"FTSEMIB.MI", "AUSTRALIEN":"^AXJO","NEUSEELAND":"^NZ50",
-    "Nikkei 225": "^N225",  "CSI300 ": "000300.SS", "SINGAPUR":"^STI", "IBOVESPA": "^BVSP", "Mexico": "^MXX" ,  "Mexico": "^MXX" ,"ARGENTIN ":"^MERV", "AGYPTEN":"^CASE30", 
-    "SÜD AFRICA":"^J200.JO","DUBAI ":"DFMGI.AE", "SAUDI ARAB":"^TASI.SR","ISRAEL":"^TA125.TA","BTC-USD": "BTC-USD", "ETH-USD": "ETH-USD", "ETH-EUR": "ETH-EUR", 
-    "Gold": "GC=F", "Silber": "SI=F", "BRENT": "BZ=F", "VIX": "^VIX", "EUR/TRY": "EURTRY=X", "EUR/USD": "EURUSD=X","USDGBP": "USDGBP=X","USDJPY": "JPY=X", "RINF": "RINF",  "MOVE": "^MOVE3M", "EXY": "^129992-USD-CURW", "DXY": "DX-Y.NYB",
-}
+t_port,t_sig,t_multi,t_sec,t_pine=st.tabs(['💰 PORTFOLIO','🚦 SIGNAL MONITOR','🖼️ TERMINAL','📈 SEKTOREN','🧠 PINE SCRIPT ANALYSE'])
 
-m_cols = st.columns(8)
-
-for i, (n, s) in enumerate(m_tickers.items()):
-    try:
-        ticker = yf.Ticker(s)
-        info = ticker.fast_info
-        cp = info.last_price
-        pc = info.previous_close
-        
-        # --- NACHKOMMASTELLEN-LOGIK ---
-        # Wenn es eine Währung (=X) oder der Dollar Index (DX) ist -> 4 Stellen
-        if "=X" in s or "DX" in s:
-            precision = ".4f"
-        else:
-            precision = ".2f"
-        
-        # Prozentuale Änderung berechnen
-        delta_val = None
-        if pc and cp:
-            pct = ((cp - pc) / pc) * 100
-            delta_val = f"{pct:+.2f}%"
-
-        # Anzeige mit der gewählten Präzision
-        m_cols[i % 8].metric(
-            label=n, 
-            value=f"{cp:{precision}}", # Hier wird dynamisch .2f oder .4f genutzt
-            delta=delta_val
-        )
-    except: 
-        m_cols[i % 8].metric(n, "Err")
-
-t_port, t_sig, t_multi, t_sec = st.tabs(["💰 PORTFOLIO", "🚦 SIGNAL MONITOR", "🖼️ TERMINAL", "📈 SEKTOREN"])
-
-# --- TAB 1: PORTFOLIO (UPDATE: 1H, 24H & EK ANZEIGE) ---
 with t_port:
-    st.subheader("🔍 Neues Asset suchen & Portfolio erweitern")
-    with st.expander("➕ Asset-Eingabemaske", expanded=False):
-        with st.form("quick_add"):
-            c1, c2, c3, c4, c5 = st.columns([1.5, 1, 1, 1, 1])
-            ntick = c1.text_input("Ticker (z.B. AAPL, BTC-USD)")
-            nname = c2.text_input("Name (optional)")
-            nqty = c3.number_input("Menge", format="%.4f")
-            nek = c4.number_input("EK (Lokalwährung)", format="%.2f")
-            ncat = c5.selectbox("Typ", ["Aktie", "Krypto", "ETF"])
-            if st.form_submit_button("➕ Hinzufügen"):
-                # Erweitertes get_live_data wird hier genutzt
-                t_info = yf.Ticker(ntick)
-                try:
-                    hist = t_info.history(period="2d")
-                    cp = hist['Close'].iloc[-1]
-                    curr = t_info.fast_info.currency
-                    fname = nname if nname else ntick.upper()
-                    nrow = pd.DataFrame([{"ticker":ntick.upper(),"name":fname,"menge":nqty,"kaufpreis":nek,"typ":ncat,"curr":curr}])
-                    if os.path.exists(filename):
-                        pd.concat([pd.read_csv(filename), nrow]).to_csv(filename, index=False)
-                    else: nrow.to_csv(filename, index=False)
-                    st.success(f"{fname} hinzugefügt!"); st.rerun()
-                except: st.error("Ticker nicht gefunden!")
+    st.subheader('🔍 Portfolio verwalten')
+    fields=['ticker','name','menge','kaufpreis','typ','curr']
+    portfolio=read_csv(PORT,fields)
+    with st.expander('➕ Asset-Eingabemaske'):
+        with st.form('add_asset'):
+            cols=st.columns(5)
+            tick=cols[0].text_input('Ticker (z.B. AAPL)')
+            name=cols[1].text_input('Name (optional)')
+            qty=cols[2].number_input('Menge',min_value=0.0,format='%.4f')
+            cost=cols[3].number_input('EK (Lokalwährung)',min_value=0.0,format='%.2f')
+            typ=cols[4].selectbox('Typ',['Aktie','Krypto','ETF'])
+            if st.form_submit_button('➕ Hinzufügen'):
+                if not tick.strip() or qty<=0: st.error('Ticker und positive Menge erforderlich')
+                else:
+                    try:
+                        _,_,curr=live(tick.strip().upper())
+                        row={'ticker':tick.strip().upper(),'name':name or tick.upper(),'menge':qty,'kaufpreis':cost,'typ':typ,'curr':curr}
+                        save_csv(PORT,pd.concat([portfolio,pd.DataFrame([row])],ignore_index=True)); st.rerun()
+                    except Exception as e: st.error(f'Ticker nicht gefunden: {e}')
+    entries=[]
+    for idx,row in portfolio.iterrows():
+        try:
+            h=history(str(row.ticker),'5d','1h')
+            if h.empty: continue
+            p=float(h['Close'].iloc[-1]); currency=live(str(row.ticker))[2] or row.curr
+            rate=fx(currency,base); qty=float(row.menge); cost=float(row.kaufpreis)
+            v=qty*p*rate; inv=qty*cost*rate
+            ch1=(p/float(h['Close'].iloc[-2])-1)*100 if len(h)>1 else 0
+            ch24=(p/float(h['Close'].iloc[0])-1)*100 if len(h)>1 else 0
+            entries.append((idx,row,v,inv,ch1,ch24,rate))
+        except Exception: continue
+    if entries:
+        tv=sum(x[2] for x in entries); inv=sum(x[3] for x in entries)
+        st.metric(f'🏦 GESAMTDEPOT ({base})',f'{tv:,.2f}',f'{(tv/inv-1)*100:+.2f}% ({tv-inv:+,.2f})' if inv else '0%')
+    for typ in ['Aktie','Krypto','ETF']:
+        subset=[x for x in entries if x[1].typ==typ]
+        if not subset: continue
+        with st.expander(f'📦 {typ}s',expanded=True):
+            for idx,row,v,inv,ch1,ch24,rate in subset:
+                c=st.columns([2,1,1,1,1,1,2]); c[0].write(f'**{row["name"]}**  | EK {row.kaufpreis}')
+                c[1].write(f'{v:,.2f} {base}'); c[2].write(f'{v-inv:+,.2f}')
+                c[3].write(f'1h {ch1:+.2f}%'); c[4].write(f'24h {ch24:+.2f}%'); c[5].write(str(row.menge))
+                with c[6]:
+                    with st.popover('📝 Bearbeiten'):
+                        with st.form(f'edit_{idx}'):
+                            nm=st.text_input('Name',str(row['name']))
+                            q=st.number_input('Menge',min_value=0.0,value=float(row.menge),key=f'q{idx}')
+                            ek=st.number_input('EK',min_value=0.0,value=float(row.kaufpreis),key=f'ek{idx}')
+                            if st.form_submit_button('Speichern'):
+                                portfolio.loc[idx,['name','menge','kaufpreis']]=[nm,q,ek]; save_csv(PORT,portfolio); st.rerun()
+                    with st.popover('💰 Verkaufen'):
+                        q=st.number_input('Menge verkaufen',min_value=0.0,max_value=float(row.menge),value=float(row.menge),key=f'sq{idx}')
+                        sale=st.number_input('Verkaufspreis (Lokalwährung)',min_value=0.0,value=float(v/float(row.menge)/rate) if float(row.menge)>0 else 0.0,key=f'sp{idx}')
+                        if st.button('Verkauf bestätigen',key=f'sell{idx}'):
+                            if q<=0: st.error('Menge muss positiv sein')
+                            else:
+                                profit=(sale-float(row.kaufpreis))*q*rate
+                                if q>=float(row.menge): portfolio=portfolio.drop(idx)
+                                else: portfolio.at[idx,'menge']=float(row.menge)-q
+                                save_csv(PORT,portfolio); st.success(f'Realisierter G/V: {profit:+.2f} {base}'); st.rerun()
+                    if st.button('🗑️',key=f'del{idx}'):
+                        save_csv(PORT,portfolio.drop(idx)); st.rerun()
+    c1,c2=st.columns(2)
+    c1.download_button('📥 Portfolio-Backup',portfolio.to_csv(index=False),'portfolio.csv','text/csv')
+    upload=c2.file_uploader('📤 Portfolio wiederherstellen',type='csv')
+    if upload is not None and st.button('CSV importieren'):
+        uploaded=pd.read_csv(upload)
+        if all(x in uploaded.columns for x in fields): save_csv(PORT,uploaded); st.rerun()
+        else: st.error('CSV-Spalten fehlen')
 
-    if os.path.exists(filename):
-        df = pd.read_csv(filename).dropna(subset=['ticker'])
-        if not df.empty:
-            results = []
-            for idx, row in df.iterrows():
-                try:
-                    t = yf.Ticker(row['ticker'])
-                    # Wir holen die Daten
-                    hist = t.history(period="2d", interval="1h")
-                    if not hist.empty:
-                        cp = hist['Close'].iloc[-1]
-                        
-                        # --- WÄHRUNGS-FIX ---
-                        # Wir schauen, was yfinance als Währung für diesen Ticker meldet
-                        asset_curr = t.fast_info.currency 
-                        
-                        # Falls yfinance nichts liefert, nehmen wir den Wert aus der CSV
-                        if not asset_curr:
-                            asset_curr = row.get('curr', base_currency)
-                        
-                        # WICHTIG: Nur umrechnen, wenn die Währungen unterschiedlich sind!
-                        if asset_curr.upper() == base_currency.upper():
-                            rate = 1.0
-                        else:
-                            rate = get_fx_rate(asset_curr, base_currency)
-                        
-                        # Berechnung der Werte in Basiswährung
-                        val_base = row['menge'] * cp * rate
-                        inv_base = row['menge'] * row['kaufpreis'] * rate
-                        
-                        # Performance-Daten
-                        change_24h = ((cp / hist['Close'].iloc[0]) - 1) * 100 if len(hist) > 1 else 0
-                        change_1h = ((cp / hist['Close'].iloc[-2]) - 1) * 100 if len(hist) > 1 else 0
-                        
-                        results.append({
-                            **row, 
-                            "Wert": val_base, 
-                            "Invest": inv_base, 
-                            "GV": val_base - inv_base, 
-                            "ch1h": change_1h,
-                            "ch24h": change_24h,
-                            "orig_idx": idx
-                        })
-                except Exception as e:
-                    print(f"Fehler bei {row['ticker']}: {e}")
-                    continue
-
-            if results:
-                rdf = pd.DataFrame(results)
-                total_v = rdf['Wert'].sum()
-                total_gv = rdf['GV'].sum()
-                total_inv = rdf['Invest'].sum()
-                total_p = (total_gv / total_inv * 100) if total_inv > 0 else 0
-                
-                st.metric(f"🏦 GESAMTDEPOT ({base_currency})", f"{total_v:,.2f}", f"{total_p:+.2f}% ({total_gv:,.2f})")
-                st.divider()
-
-                # --- ASSET LISTEN ---
-                for k in ["Aktie", "Krypto", "ETF"]:
-                    sub = rdf[rdf['typ'] == k]
-                    if not sub.empty:
-                        s_wert = sub['Wert'].sum()
-                        s_gv = sub['GV'].sum()
-                        with st.expander(f"📦 {k}s (Summe: {s_wert:,.2f} | G/V: {s_gv:+.2f})", expanded=True):
-                            # Spalten-Layout angepasst für 1h und 24h
-                            h1, h2, h3, h4, h5, h6, h7 = st.columns([2, 1.2, 1.2, 0.8, 0.8, 0.8, 1.2])
-                            h1.caption("NAME / EK")
-                            h2.caption(f"WERT ({base_currency})")
-                            h3.caption("G/V")
-                            h4.caption("1H %")
-                            h5.caption("24H %")
-                            h6.caption("MENGE")
-                            h7.caption("AKTION")
-
-                            for _, r in sub.iterrows():
-                                c1, c2, c3, c4, c5, c6, c7 = st.columns([2, 1.2, 1.2, 0.8, 0.8, 0.8, 1.2])
-                                
-                                # Spalte 1: Name und EK (Kaufpreis)
-                                c1.markdown(f"**{r['name']}**\n<small>EK: {r['kaufpreis']:,.2f}</small>", unsafe_allow_html=True)
-                                
-                                # Spalte 2: Aktueller Wert
-                                c2.write(f"{r['Wert']:,.2f}")
-                                
-                                # Spalte 3: G/V
-                                color_gv = "green" if r['GV'] >= 0 else "red"
-                                c3.markdown(f"<span style='color:{color_gv}; font-weight:bold;'>{r['GV']:+.2f}</span>", unsafe_allow_html=True)
-                                
-                                # Spalte 4: 1H %
-                                c4_col = "#00FF00" if r['ch1h'] >= 0 else "#FF4B4B"
-                                c4.markdown(f"<span style='color:{c4_col};'>{r['ch1h']:+.2f}%</span>", unsafe_allow_html=True)
-                                
-                                # Spalte 5: 24H %
-                                c5_col = "#00FF00" if r['ch24h'] >= 0 else "#FF4B4B"
-                                c5.markdown(f"<span style='color:{c5_col};'>{r['ch24h']:+.2f}%</span>", unsafe_allow_html=True)
-                                
-                                # Spalte 6: Menge
-                                c6.write(f"{r['menge']}")
-                                
-                                # Spalte 7: Aktionen
-                                with c7:
-                                    col_edit, col_sell, col_del = st.columns(3)
-                                    with col_edit:
-                                        with st.popover("📝"):
-                                            with st.form(f"ed_{r['orig_idx']}"):
-                                                en = st.text_input("Name", r['name'])
-                                                em = st.number_input("Menge", float(r['menge']))
-                                                ee = st.number_input("EK", float(r['kaufpreis']))
-                                                if st.form_submit_button("Speichern"):
-                                                    df_edit = pd.read_csv(filename)
-                                                    df_edit.at[r['orig_idx'], 'name'] = en
-                                                    df_edit.at[r['orig_idx'], 'menge'] = em
-                                                    df_edit.at[r['orig_idx'], 'kaufpreis'] = ee
-                                                    df_edit.to_csv(filename, index=False)
-                                                    st.rerun()
-                                    with col_sell:
-                                        with st.popover("💰"):
-                                            # Hier sind jetzt zwei Eingabefelder
-                                            v_m = st.number_input("Menge verkaufen", 0.0, float(r['menge']), float(r['menge']), key=f"vs_{r['orig_idx']}")
-                                            v_p = st.number_input("Verkaufspreis (pro Stück)", 0.0, None, float(r['Wert']/r['menge']), key=f"vp_{r['orig_idx']}")
-                                            
-                                            if st.button("Verkauf Bestätigen", key=f"vb_{r['orig_idx']}"):
-                                                df_sell = pd.read_csv(filename)
-                                                
-                                                # Berechnung des realisierten Gewinns für die Anzeige
-                                                gewinn = (v_p - r['kaufpreis']) * v_m
-                                                
-                                                if v_m >= r['menge']:
-                                                    # Komplettverkauf: Zeile löschen
-                                                    df_sell = df_sell.drop(r['orig_idx'])
-                                                    st.success(f"Komplett verkauft! Realisierter G/V: {gewinn:,.2f}")
-                                                else:
-                                                    # Teilverkauf: Menge reduzieren
-                                                    df_sell.at[r['orig_idx'], 'menge'] = r['menge'] - v_m
-                                                    st.success(f"Teilverkauf gebucht! Gewinn: {gewinn:,.2f}")
-                                                
-                                                df_sell.to_csv(filename, index=False)
-                                                st.rerun()
-                                    with col_del:
-                                        if st.button("🗑️", key=f"dl_{r['orig_idx']}"):
-                                            df_del = pd.read_csv(filename)
-                                            df_del = df_del.drop(r['orig_idx'])
-                                            df_del.to_csv(filename, index=False)
-                                            st.rerun()
-    st.divider()
-    cd, cu = st.columns(2)
-    if os.path.exists(filename): 
-        cd.download_button("📥 Backup CSV", pd.read_csv(filename).to_csv(index=False), "portfolio.csv")
-    up = cu.file_uploader("📤 CSV Wiederherstellen", type="csv")
-    if up: 
-        pd.read_csv(up).to_csv(filename, index=False)
-        st.rerun()
-# --- TAB 2: SIGNAL MONITOR ---
 with t_sig:
-    s_watch = pd.read_csv(signal_watchlist_file)['ticker'].tolist() if os.path.exists(signal_watchlist_file) else ["^GDAXI", "BTC-USD", "ETH-USD", "^GSPC","^NDX","^DJI", "KOSPI-3.KS", "^SDAXI", "^MDAXI", "^TECDAX","^RUT", 
-    "^N225", "000300.SS", "GC=F", "SI=F", "BZ=F", "AAPL", "INTC", "ADBE", "META", "GOOG","^VIX", "EURTRY=X", "EURUSD=X", "JPY=X", "GBPEUR=X",  "RINF", "^MOVE3M", "^129992-USD-CURW", "DX-Y.NYB",]
-    with st.form("s_add"):
-        ns = st.text_input("Ticker zur Watchlist speichern:")
-        if st.form_submit_button("Add"):
-            if ns and ns.upper() not in s_watch:
-                s_watch.append(ns.upper()); pd.DataFrame({"ticker": s_watch}).to_csv(signal_watchlist_file, index=False); st.rerun()
-    
-    for t in s_watch:
+    defaults=['^GDAXI','BTC-USD','ETH-USD','^GSPC','^NDX','^DJI','^KS11','^SDAXI','^MDAXI','^TECDAX','^RUT','^N225','000300.SS','GC=F','SI=F','BZ=F','AAPL','INTC','ADBE','META','GOOG','^VIX','EURTRY=X','EURUSD=X','JPY=X','GBPEUR=X','RINF','^MOVE3M','DX-Y.NYB']
+    stored=read_csv(WATCH,['ticker']); watch=stored.ticker.dropna().astype(str).tolist() if not stored.empty else defaults
+    with st.form('add_watch'):
+        tick=st.text_input('Ticker zur Watchlist hinzufügen')
+        if st.form_submit_button('Add') and tick.strip():
+            if tick.upper() not in watch: watch.append(tick.upper()); save_csv(WATCH,pd.DataFrame({'ticker':watch})); st.rerun()
+    for tick in watch:
         try:
-            sd = yf.download(t, period="2mo", interval=(tf if tf in ["5m", "1h", "1d"] else "1h"), progress=False)
-            if not sd.empty:
-                if isinstance(sd.columns, pd.MultiIndex): sd.columns = sd.columns.get_level_values(0)
-                if tf in ["4h", "8h", "12h"]: sd = sd.resample(tf).agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'})
-                sig = calculate_signals(sd)
-                c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 0.5])
-                c1.write(f"**{t}**")
-                c2.write(f"RSI: {sig['rsi']:.1f}")
-                c3.write(f"{sig['sentiment']}")
-                c4.write(f"CVD: {'📈' if sig['cvd'] > 0 else '📉'}")
-                color = "green" if "LONG" in sig['trend'] else "red" if "SHORT" in sig['trend'] else "gray"
-                c5.markdown(f"<div style='background-color:{color}; color:white; padding:5px; text-align:center; border-radius:5px;'>{sig['trend']}</div>", unsafe_allow_html=True)
-                if c6.button("🗑️", key=f"ds_{t}"):
-                    s_watch.remove(t); pd.DataFrame({"ticker": s_watch}).to_csv(signal_watchlist_file, index=False); st.rerun()
-        except: pass
+            intr={'5m':'5m','30m':'30m','1h':'1h','4h':'1h','8h':'1h','12h':'1h','1d':'1d'}[tf]
+            period='1mo' if intr=='5m' else '2mo'
+            d=history(tick,period,intr)
+            if tf in ['4h','8h','12h'] and not d.empty:
+                d=d.resample({'4h':'4h','8h':'8h','12h':'12h'}[tf]).agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}).dropna()
+            if len(d)<20: continue
+            x=indicators(d); a=x.iloc[-1]; signal=decision(x)
+            c=st.columns([1,1,1,1,2,.5]); c[0].write(f'**{tick}**')
+            c[1].write(f"RSI: {a['rsi']:.1f}"); c[2].write('BULLISH 🚀' if a['rsi']>50 else 'BEARISH 📉')
+            c[3].write('CVD: 📈' if a['cvd_proxy']>0 else 'CVD: 📉'); c[4].write(signal)
+            if c[5].button('🗑️',key=f'wd{tick}'):
+                watch.remove(tick); save_csv(WATCH,pd.DataFrame({'ticker':watch})); st.rerun()
+        except Exception: continue
 
-# --- TAB 3: TERMINAL (KORRIGIERTE VERSION) ---
 with t_multi:
-    # 1. FUNKTION ZUM SPEICHERN (Hier definieren)
-    def save_all_charts():
-        ticker_liste = []
-        for j in range(16):
-            key = f"tm_{j}"
-            # Wert aus Session State holen, Fallback auf BTCUSD
-            val = st.session_state.get(key, "BTCUSD")
-            ticker_liste.append(val)
-        
-        # Speichern in die Datei
-        pd.DataFrame({"ticker": ticker_liste}).to_csv(chart_config_file, index=False)
-
-    # 2. DATEN LADEN
-    if os.path.exists(chart_config_file):
-        try:
-            saved_t = pd.read_csv(chart_config_file)['ticker'].tolist()
-        except:
-            saved_t = ["BTCUSD"] * 16
-    else:
-        saved_t = ["BTCUSD"] * 16
-
-    # Liste auf 16 auffüllen, falls sie kürzer ist
-    while len(saved_t) < 16:
-        saved_t.append("BTCUSD")
-    
-    # Timeframe-Mapping
-    tv_tf = {"5m":"5","30m":"30","1h":"60","4h":"240","8h":"480","12h":"720","1d":"D"}.get(tf, "D")
-    
-    t_cols = st.columns(cols_layout)
-    
-    # 3. DIE CHARTS ANZEIGEN
+    saved=read_csv(CHARTS,['ticker']).ticker.fillna('BTCUSD').tolist()
+    saved=(saved+['BTCUSD']*16)[:16]
+    tv_tf={'5m':'5','30m':'30','1h':'60','4h':'240','8h':'480','12h':'720','1d':'D'}[tf]
+    cols=st.columns(cols_layout)
+    def save_charts():
+        vals=[st.session_state.get(f'tm_{j}',saved[j]) for j in range(16)]
+        save_csv(CHARTS,pd.DataFrame({'ticker':vals}))
     for i in range(num_charts):
-        # WICHTIG: Die Spalte korrekt auswählen
-        with t_cols[i % cols_layout]:
-            # Das Eingabefeld
-            ti = st.text_input(
-                f"Fenster {i+1}", 
-                value=saved_t[i], 
-                key=f"tm_{i}", 
-                on_change=save_all_charts # Ruft die Funktion oben auf
-            )
-            
-            # Das TradingView Widget
-            components.html(f"""
-                <div id="tv_{i}" style="height:450px;"></div>
-                <script src="https://s3.tradingview.com/tv.js"></script>
-                <script>
-                new TradingView.widget({{
-                  "autosize": true,
-                  "symbol": "{ti}",
-                  "interval": "{tv_tf}",
-                  "timezone": "Europe/Berlin",
-                  "theme": "dark",
-                  "style": "1",
-                  "locale": "de",
-                  "enable_publishing": false,
-                  "hide_side_toolbar": false,
-                  "allow_symbol_change": true,
-                  "container_id": "tv_{i}"
-                }});
-                </script>
-            """, height=460)
+        with cols[i%cols_layout]:
+            ticker=st.text_input(f'Fenster {i+1}',value=saved[i],key=f'tm_{i}',on_change=save_charts)
+            config={'autosize':True,'symbol':ticker,'interval':tv_tf,'timezone':'Europe/Berlin','theme':'dark','style':'1','locale':'de','enable_publishing':False,'hide_side_toolbar':False,'allow_symbol_change':True,'container_id':f'tv_{i}'}
+            widget=f'<div id="tv_{i}" style="height:450px"></div><script src="https://s3.tradingview.com/tv.js"></script><script>new TradingView.widget({json.dumps(config)});</script>'
+            components.html(widget,height=460)
+    st.success('✅ Chart-Ticker werden nach ENTER gespeichert.')
 
-    # DIESE ZEILE WAR FALSCH EINGERÜCKT (JETZT KORREKT UNTER DER FOR-SCHLEIFE)
-    st.success("✅ Automatisches Speichern aktiv: Tippe einen Ticker und drücke ENTER.")
-# --- TAB 4: SEKTOREN ---
 with t_sec:
-    st.subheader("🌐 Globaler Sektor-Trend (5 Tage)")
-    
-    with st.spinner('Analysiere Sektoren...'):
-        sec_df = get_sector_performance()
-    
-    if not sec_df.empty:
-        # Sortieren: Beste Sektoren nach oben
-        sec_df = sec_df.sort_values(by="Trend %", ascending=False)
-        
-        # Anzeige in Kacheln (4 pro Reihe)
-        rows = [sec_df.iloc[i:i+4] for i in range(0, len(sec_df), 4)]
-        
-        for row_data in rows:
-            cols = st.columns(4)
-            for i, (idx, row) in enumerate(row_data.iterrows()):
-                color = "#2ecc71" if row['Trend %'] > 0 else "#e74c3c"
-                cols[i].markdown(f"""
-                    <div style="background-color:#1e1e1e; padding:15px; border-radius:10px; border-top: 4px solid {color}; text-align:center;">
-                        <p style="margin:0; font-size:12px; color:#bdc3c7; text-transform:uppercase;">{row['Sektor'].split(' (')[0]}</p>
-                        <h3 style="margin:0; color:{color};">{row['Trend %']:+.2f}%</h3>
-                        <small style="color:#7f8c8d;">{row['Sektor'].split('(')[1].replace(')','')}</small>
-                    </div>
-                """, unsafe_allow_html=True)
-        
-        st.divider()
-        st.caption("Daten basieren auf den US-Sektor-ETFs (XLK, XLE, SOXX etc.) als globale Benchmarks.")  
+    st.subheader('🌐 Sektor-Trend (ca. 5 Handelstage)')
+    sectors={'Technology':'XLK','Energy':'XLE','Health Care':'XLV','Financials':'XLF','Communication':'XLC','Consumer Disc.':'XLY','Industrials':'XLI','Semiconductors':'SOXX'}
+    performance=[]
+    for name,tick in sectors.items():
+        try:
+            d=history(tick,'7d','1d'); v=(float(d.Close.iloc[-1])/float(d.Close.iloc[0])-1)*100
+            performance.append({'Sektor':name,'ETF':tick,'Trend %':round(v,2)})
+        except Exception: pass
+    if performance:
+        perf=pd.DataFrame(performance).sort_values('Trend %',ascending=False)
+        for i in range(0,len(perf),4):
+            cols=st.columns(4)
+            for j,(_,r) in enumerate(perf.iloc[i:i+4].iterrows()):
+                cols[j].metric(f"{r['Sektor']} ({r['ETF']})",f"{r['Trend %']:+.2f}%")
+    else: st.info('Sektordaten derzeit nicht verfügbar.')
 
-        
+with t_pine:
+    st.subheader('🧠 Pine Script & technische Analyse')
+    st.info('Pine Script läuft nicht direkt im Streamlit-Widget. Die Analyse unten wird in Python berechnet. Pine-Code kannst du speichern und in TradingView einfügen.')
+    left,right=st.columns([2,1])
+    tick=left.text_input('Analyse-Ticker (Yahoo Finance)',value='BTC-USD')
+    interval=right.selectbox('Analyse-Zeitrahmen',['1d','1h','30m','5m'])
+    lookback={'1d':'1y','1h':'3mo','30m':'1mo','5m':'5d'}[interval]
+    try:
+        data=history(tick.strip(),lookback,interval)
+        if len(data)<55: st.warning('Für diesen Ticker sind zu wenige Kursdaten vorhanden.')
+        else:
+            d=indicators(data); a=d.iloc[-1]; b=d.iloc[-2]
+            signal=decision(d)
+            c=st.columns(5)
+            c[0].metric('Kurs',f"{a['Close']:.4f}")
+            c[1].metric('RSI 14',f"{a['rsi']:.1f}")
+            c[2].metric('Stoch %K / %D',f"{a['k']:.1f} / {a['d']:.1f}")
+            c[3].metric('MACD',f"{a['macd']:.4f}")
+            c[4].metric('Signal',signal)
+            st.line_chart(d[['Close','ema20','ema50']].rename(columns={'Close':'Kurs','ema20':'EMA 20','ema50':'EMA 50'}))
+            st.line_chart(d[['rsi']].rename(columns={'rsi':'RSI 14'}))
+            st.line_chart(d[['macd','macd_signal']].rename(columns={'macd':'MACD','macd_signal':'Signallinie'}))
+            st.line_chart(d[['k','d']].rename(columns={'k':'Stoch %K','d':'Stoch %D'}))
+            ema_buy=b['ema20']<=b['ema50'] and a['ema20']>a['ema50']
+            ema_sell=b['ema20']>=b['ema50'] and a['ema20']<a['ema50']
+            macd_buy=b['macd']<=b['macd_signal'] and a['macd']>a['macd_signal']
+            macd_sell=b['macd']>=b['macd_signal'] and a['macd']<a['macd_signal']
+            st.write('**Kreuzung auf der letzten abgeschlossenen bzw. zuletzt verfügbaren Kerze:**')
+            st.write('EMA: '+('🟢 BUY' if ema_buy else '🔴 SELL' if ema_sell else 'Keine neue Kreuzung'))
+            st.write('MACD: '+('🟢 BUY' if macd_buy else '🔴 SELL' if macd_sell else 'Keine neue Kreuzung'))
+            st.caption('Signale sind rein technisch, keine Anlageempfehlung. Yahoo-Finance-Daten können verzögert oder unvollständig sein.')
+    except Exception as e: st.error(f'Analyse fehlgeschlagen: {e}')
+    st.divider()
+    st.subheader('📝 Pine-Script-Bibliothek')
+    example='''//@version=6
+indicator("Murat EMA 20/50", overlay=true)
+fast = ta.ema(close, 20)
+slow = ta.ema(close, 50)
+plot(fast, color=color.green)
+plot(slow, color=color.red)
+plotshape(ta.crossover(fast, slow), title="BUY", location=location.belowbar, color=color.green, style=shape.labelup, text="BUY")
+plotshape(ta.crossunder(fast, slow), title="SELL", location=location.abovebar, color=color.red, style=shape.labeldown, text="SELL")'''
+    scripts=read_csv(PINE,['name','code'])
+    names=scripts['name'].astype(str).tolist()
+    selected=st.selectbox('Gespeichertes Script öffnen',['Neues Script']+names)
+    current=example if selected=='Neues Script' else str(scripts.loc[scripts.name==selected,'code'].iloc[0])
+    title=st.text_input('Script-Name',value='Murat EMA 20/50' if selected=='Neues Script' else selected,key=f'title_{selected}')
+    code=st.text_area('Pine-Script-Code (zum Kopieren nach TradingView)',value=current,height=320,key=f'code_{selected}')
+    c1,c2=st.columns(2)
+    if c1.button('💾 Script speichern'):
+        if not title.strip(): st.error('Bitte einen Namen eingeben.')
+        else:
+            scripts=scripts[scripts.name!=title.strip()]
+            scripts=pd.concat([scripts,pd.DataFrame([{'name':title.strip(),'code':code}])],ignore_index=True)
+            save_csv(PINE,scripts); st.success('Script gespeichert.')
+    c2.download_button('📥 Pine Script herunterladen',code,file_name='murat_indicator.pine',mime='text/plain')
+    st.markdown('[TradingView Pine Editor öffnen](https://www.tradingview.com/chart/)')
+    st.caption('Das Speichern des Pine-Codes führt ihn nicht in Streamlit aus. Änderungen an Pine-Code verändern die Python-Analyse oben nicht automatisch.')
+PY
+python -m py_compile /mnt/data/app.py && wc -l /mnt/data/app.py
