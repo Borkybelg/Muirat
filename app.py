@@ -1,3 +1,73 @@
+"""Volume Candle + 5 SMA: Erweiterung fuer den Pine-Script-Analyse-Tab.
+Aufruf innerhalb von `with t_pine:`: show_volume_sma(history)
+`history` ist die vorhandene Funktion aus app.py.
+"""
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+
+
+def show_volume_sma(load_history):
+    st.subheader('🕯️ Volume Candle + Dynamische SMA Farben')
+    c1, c2, c3 = st.columns(3)
+    ticker = c1.text_input('Ticker', 'BTC-USD', key='volume_sma_ticker')
+    timeframe = c2.selectbox('Intervall', ['1d', '1h', '30m', '5m'], key='volume_sma_tf')
+    volume_period = c3.number_input('Volumen-EMA-Periode', 1, 500, 20, key='volume_sma_period')
+    factor = st.number_input('Volumenfaktor', min_value=0.0, max_value=100.0,
+                             value=1.25, step=0.05, key='volume_sma_factor')
+    periods = []
+    columns = st.columns(5)
+    for i, default in enumerate([7, 20, 50, 100, 200]):
+        periods.append(columns[i].number_input(f'SMA {i + 1}', min_value=1,
+                                                max_value=1000, value=default,
+                                                key=f'volume_sma_len_{i}'))
+    lookback = {'1d': '2y', '1h': '3mo', '30m': '1mo', '5m': '5d'}[timeframe]
+    try:
+        df = load_history(ticker.strip(), lookback, timeframe).copy()
+        if df.empty or len(df) < 2:
+            st.warning('Keine ausreichenden Kursdaten verfügbar.')
+            return
+        required = ['Open', 'High', 'Low', 'Close', 'Volume']
+        if any(col not in df.columns for col in required):
+            st.warning('OHLCV-Daten fehlen.')
+            return
+        for col in required:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        df = df.dropna(subset=required)
+        if df.empty:
+            st.warning('Keine gültigen Kursdaten vorhanden.')
+            return
+        vol_ema = df['Volume'].ewm(span=volume_period, adjust=False).mean()
+        heavy = df['Volume'] > vol_ema * factor
+        rising = df['Close'] > df['Open']
+        falling = df['Close'] < df['Open']
+        colors = [('#00ff00' if hv and up else '#ff0000' if hv and down
+                   else '#c0c0c0' if up else '#808080')
+                  for hv, up, down in zip(heavy, rising, falling)]
+        fig = go.Figure()
+        # Eine Candlestick-Spur pro Kerze erhält die individuelle Pine-barcolor-Farbe.
+        # Mit showlegend=False bleibt die Legende übersichtlich.
+        for i, (_, row) in enumerate(df.iterrows()):
+            fig.add_trace(go.Candlestick(
+                x=[df.index[i]], open=[row['Open']], high=[row['High']],
+                low=[row['Low']], close=[row['Close']],
+                increasing_line_color=colors[i], decreasing_line_color=colors[i],
+                increasing_fillcolor=colors[i], decreasing_fillcolor=colors[i],
+                showlegend=False, hoverinfo='x+y'))
+        for length, color in zip(periods, ['blue', 'green', 'yellow', 'red', 'white']):
+            sma = df['Close'].rolling(window=length, min_periods=length).mean()
+            fig.add_trace(go.Scatter(x=df.index, y=sma, mode='lines',
+                                     name=f'SMA {length}', line=dict(color=color, width=1.7)))
+        fig.update_layout(template='plotly_dark', height=620, xaxis_rangeslider_visible=False,
+                          title=f'{ticker.upper()} | Volume Candle + SMA',
+                          xaxis_title='Zeit', yaxis_title='Kurs',
+                          margin=dict(l=20, r=20, t=50, b=20))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption('Pine-Logik nachgebildet. Die Kursdaten stammen von Yahoo Finance; Abweichungen zu TradingView sind möglich.')
+    except Exception as exc:
+        st.error(f'Chart konnte nicht geladen werden: {exc}')
+
+
 import os
 import json
 import hmac
